@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# craft-update: build and install the ArtCraft "Craft" apps (github.com/storytold) from source.
+# craft-update: install and update the ArtCraft "Craft" apps (github.com/storytold).
 # https://github.com/fqazzazee/craft-update
 #
-#   craft-update              pull every app; rebuild the ones with new commits
+#   craft-update              update every app that has a new version
 #   craft-update photocraft   only these apps
-#   craft-update --force      rebuild even when nothing changed
-#   craft-update --list       show apps, installed commit and upstream status
+#   craft-update --force      reinstall or rebuild even when nothing changed
+#   craft-update --list       show apps, installed version and upstream status
 #   craft-update --watch      dashboard: last update and new versions per app; live progress
 #                             while an update runs (from any terminal)
 #
-# Apps live in ~/git/<app>. The app list is ~/.config/craft-update/apps (one name per line,
-# optional cargo flags after the name). Add a line and run craft-update to install a new app;
-# a missing repo is cloned. A failed build keeps the previous binary.
-# The token @x11 on a line makes the launcher start that app through Xwayland, so GNOME draws
-# its real title bar (min/max/close) instead of winit's plain Wayland fallback.
+# Each app is installed from its latest GitHub release when that has a build for this machine,
+# and built from source (~/git/<app>, branch main) when it doesn't. The app list is
+# ~/.config/craft-update/apps: one name per line, optionally followed by
+#   @source   always build this app from source, to follow main instead of releases
+#   @x11      start the app through Xwayland, so GNOME draws its real title bar (min/max/close)
+#             instead of winit's plain Wayland fallback
+#   anything else is passed to cargo build when the app is built from source.
+# Add a line and run craft-update to install a new app. A failed update keeps the previous
+# version.
 set -uo pipefail
 
 SRC_DIR="${CRAFT_SRC_DIR:-$HOME/git}"
@@ -22,18 +26,52 @@ CONF="${XDG_CONFIG_HOME:-$HOME/.config}/craft-update/apps"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/craft-update"
 BIN_DIR="$HOME/.local/bin"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+APPS_DIR="$DATA/craft-update"  # apps installed from a release: <app>/{bin,share}
 ORG_URL="https://github.com/storytold"
+# Fingerprint of the "ArtCraft Linux Release Signing Key" (release-signing-key.asc in every
+# release). Release checksums must be signed by it.
+SIGNING_KEY=2B76741B414AAD6CD33E631213A005C0B9D7C3ED
 
-for tool in git cargo; do
-  command -v "$tool" >/dev/null || { echo "craft-update: $tool not found; install it first" >&2; exit 1; }
-done
+mkdir -p "$STATE" "$BIN_DIR" "$APPS_DIR" "$DATA/applications" "$DATA/icons" "$DATA/mime/packages"
 
-mkdir -p "$STATE" "$BIN_DIR" "$DATA/applications" "$DATA/icons" "$DATA/mime/packages"
+# The name upstream gives this machine's release builds ("linux-x86_64"), or empty when none
+# can be used here. They need glibc 2.35 or newer (2.39 on riscv64).
+release_target() {
+  local arch libc min=235 tool
+  [[ $(uname -s) == Linux ]] || return 1
+  for tool in curl tar sha256sum; do command -v "$tool" >/dev/null || return 1; done
+  arch=$(uname -m)
+  case $arch in x86_64|aarch64) ;; riscv64) min=239 ;; *) return 1 ;; esac
+  libc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || return 1
+  [[ $libc =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] || return 1
+  ((BASH_REMATCH[1] * 100 + BASH_REMATCH[2] >= min)) && echo "linux-$arch"
+}
+TARGET=$(release_target)
+
+# Find an app's latest release with a build for this machine. Sets tag ("v1.2.3"), url (the
+# tarball) and size (its bytes). Returns 1 when there is none, 2 when GitHub can't be reached.
+find_release() {
+  local app=$1 head
+  [[ -n $TARGET ]] || return 1
+  # GitHub redirects /releases/latest to the newest release that is not a pre-release.
+  url=$(curl -fsSL --max-time 30 -o /dev/null -w '%{url_effective}' "$ORG_URL/$app/releases/latest" 2>/dev/null) || return 2
+  tag=${url##*/}
+  [[ $url == */releases/tag/* && $tag =~ ^v[0-9][0-9A-Za-z._-]*$ ]] || return 1
+  url=$ORG_URL/$app/releases/download/$tag/$app-${tag#v}-$TARGET.tar.gz
+  head=$(curl -sIL --max-time 30 "$url" 2>/dev/null | tr -d '\r') || return 2
+  size=$(awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }' <<<"$head")
+  case $(awk '/^HTTP/ { code = $2 } END { print code }' <<<"$head") in
+    200) return 0 ;;
+    404) return 1 ;;
+    *) return 2 ;;
+  esac
+}
 
 if [[ ! -f $CONF ]]; then
   mkdir -p "$(dirname "$CONF")"
   cat >"$CONF" <<'EOF'
-# One app per line: <repo-name> [extra cargo build flags] [@x11 = launch via Xwayland]
+# One app per line: <repo-name> [@source = build from source] [@x11 = launch via Xwayland]
+# [extra cargo build flags, used when the app is built from source]
 pdfcraft
 photocraft --features heif
 deckcraft
@@ -61,16 +99,20 @@ when() {
 
 dur() { printf '%dm %02ds' $(($1 / 60)) $(($1 % 60)); }
 
-# Ask GitHub for each app's latest commit, in the background. Read-only, so it is safe while
-# an update is pulling the same repos.
+# Ask GitHub for each app's latest version, in the background: the release tag for apps that
+# install from releases, the newest commit for apps built from source. Read-only, so it is
+# safe while an update is running.
 check_upstream() {
-  local app dir branch
+  local app dir branch tag url size rel
   for app in "${apps[@]}"; do
     dir=$SRC_DIR/$app
-    [[ -d $dir/.git ]] || continue
-    branch=$(git -C "$dir" rev-parse --abbrev-ref '@{u}' 2>/dev/null) || continue
-    (timeout 20 git -C "$dir" ls-remote -q origin "refs/heads/${branch#*/}" 2>/dev/null |
-       cut -f1 >"$tmp/$app.remote.new" && mv "$tmp/$app.remote.new" "$tmp/$app.remote") &
+    (rel=1
+     [[ -n ${from_source[$app]:-} ]] || { find_release "$app"; rel=$?; }
+     if ((rel == 0)); then
+       echo "$tag"
+     elif ((rel == 1)) && [[ -d $dir/.git ]] && branch=$(git -C "$dir" rev-parse --abbrev-ref '@{u}' 2>/dev/null); then
+       timeout 20 git -C "$dir" ls-remote -q origin "refs/heads/${branch#*/}" 2>/dev/null | cut -f1
+     fi >"$tmp/$app.remote.new" && mv "$tmp/$app.remote.new" "$tmp/$app.remote") &
   done
 }
 
@@ -79,6 +121,7 @@ upstream() {
   remote=$(cat "$tmp/$app.remote" 2>/dev/null)
   if [[ -z $remote ]]; then echo "${C_DIM}checking...${C_OFF}"
   elif [[ $remote == "$built" ]]; then echo "${C_OK}up to date${C_OFF}"
+  elif [[ $remote == v* ]]; then echo "${C_NEW}$remote available${C_OFF}"
   elif [[ $built != none ]] && n=$(git -C "$SRC_DIR/$app" rev-list --count "$built..$remote" 2>/dev/null); then
     echo "${C_NEW}$n new commit$( ((n == 1)) || echo s)${C_OFF}"
   else echo "${C_NEW}update available${C_OFF}"; fi
@@ -117,13 +160,13 @@ frame() {
     if [[ -f $STATE/$app.built ]]; then updated=$(when "$(date -r "$STATE/$app.built" +%s)"); else updated="never"; fi
     read -r state ts info < <(cat "$RUN/$app" 2>/dev/null)
     case ${state:-} in
-      queued)   state="${C_DIM}queued${C_OFF}" ;;
-      pulling)  state="${C_RUN}pulling${C_OFF}"; current=$app ;;
-      building) state="${C_RUN}building $(dur $((now - ts)))${C_OFF}"; current=$app ;;
-      built)    state="${C_OK}built in $(dur "$info")${C_OFF}" ;;
+      queued) state="${C_DIM}queued${C_OFF}" ;;
+      checking|pulling) state="${C_RUN}$state${C_OFF}"; current=$app ;;
+      downloading|building) state="${C_RUN}$state $(dur $((now - ts)))${C_OFF}"; current=$app ;;
+      installed|built) state="${C_OK}$state in $(dur "$info")${C_OFF}" ;;
       uptodate) state="${C_DIM}no changes${C_OFF}" ;;
-      failed)   state="${C_ERR}FAILED ($info)${C_OFF}" ;;
-      *)        state="" ;;
+      failed) state="${C_ERR}FAILED ($info)${C_OFF}" ;;
+      *) state="" ;;
     esac
     # Pad by visible width: the colour codes would throw printf's widths off.
     local up; up=$(upstream "$app" "$built")
@@ -132,10 +175,15 @@ frame() {
   if ((active)) && [[ -n $current ]]; then
     local p d t crates w=$((cols > 70 ? cols - 34 : 36))
     out+=$'\n'
-    if [[ $(cut -d' ' -f1 "$RUN/$current") == building ]] && p=$(cargo_progress); then
+    read -r state ts info <"$RUN/$current"
+    if [[ $state == building ]] && p=$(cargo_progress); then
       read -r d t crates <<<"$p"
       out+="${C_B}$current${C_OFF} [$(bar "$d" "$t" "$w")] $d/$t $((d * 100 / t))%"$'\n'
       out+="${C_DIM}compiling: ${crates:0:$((cols - 12))}${C_OFF}"$'\n'
+    elif [[ $state == downloading ]] && ((${info:-0} > 0)); then
+      # info is the tarball's size; the part downloaded so far is in the app's work folder.
+      d=$(stat -c %s "$APPS_DIR/.$current.tmp/release.tar.gz" 2>/dev/null || echo 0)
+      out+="${C_B}$current${C_OFF} [$(bar "$d" "$info" "$w")] $((d >> 20))/$((info >> 20)) MB $((d * 100 / info))%"$'\n'
     else
       out+="${C_B}$current${C_OFF} getting ready..."$'\n'
     fi
@@ -151,8 +199,13 @@ visible() { local x; x=$(printf '%s' "$1" | sed 's/\x1b\[[0-9;]*m//g'); echo "${
 
 watch() {
   apps=()
-  local a _
-  while read -r a _; do [[ -z $a || $a == \#* ]] || apps+=("$a"); done <"$CONF"
+  declare -A from_source=()
+  local a rest
+  while read -r a rest; do
+    [[ -z $a || $a == \#* ]] && continue
+    apps+=("$a")
+    [[ " $rest " == *" @source "* ]] && from_source[$a]=1
+  done <"$CONF"
   if [[ -t 1 ]]; then
     C_B=$'\e[1m' C_DIM=$'\e[2m' C_OK=$'\e[32m' C_NEW=$'\e[33m' C_RUN=$'\e[36m' C_ERR=$'\e[31m' C_OFF=$'\e[0m'
   else
@@ -182,7 +235,7 @@ for arg in "$@"; do
     -f|--force) force=1 ;;
     -l|--list) list=1 ;;
     -w|--watch) watch; exit 0 ;;
-    -h|--help) sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "unknown option: $arg" >&2; exit 2 ;;
     *) only+=("$arg") ;;
   esac
@@ -193,17 +246,80 @@ wanted() {
   local o; for o in "${only[@]}"; do [[ $o == "$1" ]] && return 0; done; return 1
 }
 
+# Link an app's binaries into ~/.local/bin and install its launcher entry, MIME types and
+# icons. They come from the unpacked release, or from the repo for an app built from source.
 install_files() {
-  local app=$1 x11=$2 dir=$SRC_DIR/$1 id=ai.storyteller.$1
-  ln -sfn "$dir/target/release/$app" "$BIN_DIR/$app"
-  if [[ -f $dir/packaging/linux/$id.desktop ]]; then
-    install -m644 "$dir/packaging/linux/$id.desktop" "$DATA/applications/$id.desktop"
+  local app=$1 x11=$2 id=ai.storyteller.$1 root desktop mime icons f
+  if [[ $3 == release ]]; then
+    root=$APPS_DIR/$app
+    for f in "$root"/bin/*; do ln -sfn "$f" "$BIN_DIR/${f##*/}"; done
+    desktop=$root/share/applications/$id.desktop
+    mime=$root/share/mime/packages/$id.xml
+    icons=$root/share/icons/hicolor
+  else
+    root=$SRC_DIR/$app
+    ln -sfn "$root/target/release/$app" "$BIN_DIR/$app"
+    desktop=$root/packaging/linux/$id.desktop
+    mime=$root/packaging/linux/$id.mime.xml
+    icons=$root/assets/app-icon/hicolor
+  fi
+  if [[ -f $desktop ]]; then
+    install -m644 "$desktop" "$DATA/applications/$id.desktop"
     ((x11)) && sed -i 's/^Exec=/Exec=env -u WAYLAND_DISPLAY /' "$DATA/applications/$id.desktop"
   fi
-  [[ -f $dir/packaging/linux/$id.mime.xml ]] &&
-    install -m644 "$dir/packaging/linux/$id.mime.xml" "$DATA/mime/packages/$id.xml"
-  [[ -d $dir/assets/app-icon/hicolor ]] &&
-    cp -R "$dir/assets/app-icon/hicolor" "$DATA/icons/"
+  [[ -f $mime ]] && install -m644 "$mime" "$DATA/mime/packages/$id.xml"
+  [[ -d $icons ]] && cp -R "$icons" "$DATA/icons/"
+}
+
+# Download the release that find_release found into the folder $2 and unpack it in $2/root,
+# after checking it against the release's signed checksums. On failure, why says what failed.
+fetch_release() {
+  local app=$1 work=$2 base=${url%/*} name=${url##*/} sum sig
+  mark downloading "$(date +%s)" "$size"
+  echo "    downloading $name ($((size >> 20)) MB)"
+  if ! curl -fL --retry 2 "${curl_progress[@]}" -o "$work/release.tar.gz" "$url" ||
+     ! curl -fsSL --retry 2 -o "$work/SHA256SUMS.txt" "$base/SHA256SUMS.txt"; then
+    why=download; return 1
+  fi
+
+  sum=$(awk -v f="$name" '$2 == f { print $1 }' "$work/SHA256SUMS.txt")
+  if [[ -z $sum || $(sha256sum <"$work/release.tar.gz") != "$sum "* ]]; then
+    why=checksum; echo "    $name does not match SHA256SUMS.txt"; return 1
+  fi
+  if command -v gpg >/dev/null; then
+    # The key comes with the release, so what counts is that its fingerprint is the pinned one.
+    sig=$(curl -fsSL --retry 2 -o "$work/SHA256SUMS.txt.asc" "$base/SHA256SUMS.txt.asc" &&
+          curl -fsSL --retry 2 -o "$work/key.asc" "$base/release-signing-key.asc" &&
+          mkdir -m700 "$work/gnupg" &&
+          gpg --homedir "$work/gnupg" --batch -q --import "$work/key.asc" 2>/dev/null &&
+          gpg --homedir "$work/gnupg" --batch --status-fd 1 --verify "$work/SHA256SUMS.txt.asc" "$work/SHA256SUMS.txt" 2>/dev/null)
+    if ! grep -q "^\[GNUPG:\] VALIDSIG .* $SIGNING_KEY\$" <<<"$sig"; then
+      why=signature; echo "    SHA256SUMS.txt is not signed by the ArtCraft release key"; return 1
+    fi
+  else
+    echo "    gpg not found: checksum matches, signature not checked"
+  fi
+
+  if ! tar -xzf "$work/release.tar.gz" -C "$work/root" --strip-components=1 --no-same-owner ||
+     [[ ! -x $work/root/bin/$app ]]; then
+    why=unpack; echo "    $name does not unpack to bin/$app"; return 1
+  fi
+}
+
+# Install the release that find_release found into $APPS_DIR/<app>. The copy that is installed
+# now stays in place until the new one is downloaded, checked and unpacked.
+install_release() {
+  local app=$1 work=$APPS_DIR/.$1.tmp rc=1
+  why=install
+  rm -rf "$work"
+  if mkdir -p "$work/root" && fetch_release "$app" "$work"; then
+    if [[ ! -d $APPS_DIR/$app ]] || mv -T "$APPS_DIR/$app" "$work/old"; then
+      if mv -T "$work/root" "$APPS_DIR/$app"; then rc=0
+      elif [[ -d $work/old ]]; then mv -T "$work/old" "$APPS_DIR/$app"; fi
+    fi
+  fi
+  rm -rf "$work"
+  return $rc
 }
 
 updated=() failed=() unchanged=()
@@ -219,6 +335,7 @@ if ((!list)); then
   # Mirror everything into the log for --watch, keeping cargo's colors and progress bar.
   export CARGO_TERM_COLOR=always CARGO_TERM_PROGRESS_WHEN=always
   export CARGO_TERM_PROGRESS_WIDTH=${COLUMNS:-$(tput cols 2>/dev/null || echo 100)}
+  if [[ -t 2 ]]; then curl_progress=(--progress-bar); else curl_progress=(-sS); fi
   exec > >(tee "$LOG") 2>&1
   echo "craft-update started $(date '+%a %b %-d %H:%M')"
   rm -rf "$RUN"; mkdir -p "$RUN"; date +%s >"$RUN/.started"
@@ -230,21 +347,29 @@ if ((!list)); then
   n=0
 fi
 
-# Record an app's state for --watch: queued, pulling, building <since>, built <time> <secs>,
-# uptodate, failed <time> <what>.
+# Record an app's state for --watch: queued, checking, downloading <since> <bytes>,
+# installed <time> <secs>, pulling, building <since>, built <time> <secs>, uptodate,
+# failed <time> <what>.
 mark() { [[ -d $RUN ]] && echo "$*" >"$RUN/$app"; }
 
 while read -r app flags; do
   [[ -z $app || $app == \#* ]] && continue
   wanted "$app" || continue
   dir=$SRC_DIR/$app
-  x11=0
+  x11=0 src=0
   if [[ " $flags " == *" @x11 "* ]]; then x11=1; flags=${flags//@x11/}; fi
+  if [[ " $flags " == *" @source "* ]]; then src=1; flags=${flags//@source/}; fi
+  built=$(cat "$STATE/$app.built" 2>/dev/null || echo none)
 
   if ((list)); then
-    if [[ -d $dir/.git ]]; then
+    rel=1
+    ((src)) || { find_release "$app"; rel=$?; }
+    if ((rel == 0)); then
+      printf '%-12s installed %-10.9s %s\n' "$app" "$built" "$([[ $built == "$tag" ]] && echo "up to date" || echo "$tag available")"
+    elif ((rel == 2)); then
+      printf '%-12s installed %-10.9s could not reach GitHub\n' "$app" "$built"
+    elif [[ -d $dir/.git ]]; then
       git -C "$dir" fetch -q 2>/dev/null
-      built=$(cat "$STATE/$app.built" 2>/dev/null || echo none)
       behind=$(git -C "$dir" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo ?)
       printf '%-12s built %.9s  %s new upstream commit(s)\n' "$app" "$built" "$behind"
     else
@@ -255,6 +380,38 @@ while read -r app flags; do
 
   ((n++)); start=$SECONDS
   echo "==> [$n/$total] $app"
+
+  # A release build when there is one for this machine; rel is 1 when there is none.
+  rel=1
+  if ((!src)); then mark checking; find_release "$app"; rel=$?; fi
+  if ((rel == 2)); then
+    failed+=("$app (release check)"); echo "    FAILED (could not reach GitHub)"; mark failed 0 release-check
+    continue
+  elif ((rel == 0)); then
+    if ((!force)) && [[ $built == "$tag" && -x $APPS_DIR/$app/bin/$app ]]; then
+      echo "    up to date ($tag)"
+      mark uptodate
+      install_files "$app" "$x11" release
+      unchanged+=("$app")
+    elif install_release "$app"; then
+      install_files "$app" "$x11" release
+      echo "$tag" >"$STATE/$app.built"
+      echo "    installed $tag in $(dur $((SECONDS - start)))"
+      mark installed 0 $((SECONDS - start))
+      updated+=("$app")
+    else
+      failed+=("$app ($why)")
+      echo "    FAILED ($why)"
+      mark failed 0 "$why"
+    fi
+    continue
+  fi
+
+  if ! command -v git >/dev/null || ! command -v cargo >/dev/null; then
+    failed+=("$app (no git or cargo)"); echo "    FAILED (building from source needs git and cargo)"; mark failed 0 no-cargo
+    continue
+  fi
+  ((src)) || [[ -z $TARGET ]] || echo "    no release build for $TARGET; building from source"
   mark pulling
   if [[ ! -d $dir/.git ]]; then
     git clone -q "$ORG_URL/$app" "$dir" || { failed+=("$app (clone)"); mark failed 0 clone; continue; }
@@ -263,10 +420,10 @@ while read -r app flags; do
   fi
 
   head=$(git -C "$dir" rev-parse HEAD)
-  if ((!force)) && [[ -x $dir/target/release/$app && $(cat "$STATE/$app.built" 2>/dev/null) == "$head" ]]; then
+  if ((!force)) && [[ -x $dir/target/release/$app && $built == "$head" ]]; then
     echo "    up to date (${head:0:9})"
     mark uptodate
-    install_files "$app" "$x11"
+    install_files "$app" "$x11" source
     unchanged+=("$app")
     continue
   fi
@@ -274,9 +431,14 @@ while read -r app flags; do
   mark building "$(date +%s)"
   # shellcheck disable=SC2086  # $flags is intentionally word-split
   if (cd "$dir" && nice -n 10 cargo build --release --locked -p "$app" $flags); then
-    install_files "$app" "$x11"
+    install_files "$app" "$x11" source
     echo "$head" >"$STATE/$app.built"
-    echo "    built ${head:0:9} in $(((SECONDS - start) / 60))m $(((SECONDS - start) % 60))s"
+    # A release copy from before the app was switched to @source, and the links to its tools.
+    for f in "$APPS_DIR/$app"/bin/*; do
+      [[ $(readlink "$BIN_DIR/${f##*/}") == "$f" ]] && rm -f "$BIN_DIR/${f##*/}"
+    done
+    rm -rf "${APPS_DIR:?}/$app"
+    echo "    built ${head:0:9} in $(dur $((SECONDS - start)))"
     mark built 0 $((SECONDS - start))
     updated+=("$app")
   else

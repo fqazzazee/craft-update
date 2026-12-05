@@ -40,4 +40,4 @@ case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) echo "Note: ~/.local/bin is not on your PATH; add it so craft-update and the apps can be found." ;;
 esac
-echo "Run 'craft-update' to build the apps listed in ~/.config/craft-update/apps."
+echo "Run 'craft-update' to install the apps listed in ~/.config/craft-update/apps."
