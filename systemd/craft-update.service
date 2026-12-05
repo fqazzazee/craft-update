@@ -1,5 +1,5 @@
 [Unit]
-Description=Pull and rebuild the ArtCraft Craft apps
+Description=Update the ArtCraft Craft apps
 After=network-online.target
 
 [Service]

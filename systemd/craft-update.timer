@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily rebuild of the ArtCraft Craft apps
+Description=Daily update of the ArtCraft Craft apps
 
 [Timer]
 OnCalendar=*-*-* 12:30

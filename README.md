@@ -1,13 +1,15 @@
 # craft-update
 
-Build, install and update the [ArtCraft](https://getartcraft.com/) Crafting Apps on Linux from
-source, with launcher icons. You run updates when you want and can watch them live.
+Install and update the [ArtCraft](https://getartcraft.com/) Crafting Apps on Linux, with launcher
+icons. Apps come from their official release builds, or are built from source when you prefer that
+or no release build fits your machine. You run updates when you want and can watch them live.
 
 ![craft-update --watch: a table of the apps with when each was last updated and whether a new version is waiting, and a live progress bar while PdfCraft and PhotoCraft build](docs/watch-preview.svg)
 
-The Crafting Apps are open-source, native desktop apps written in Rust. New changes land almost
-every day. `craft-update` pulls each app's repo, rebuilds only the apps that changed, and installs
-them for your user with their menu entries, icons and file types.
+The Crafting Apps are open-source, native desktop apps written in Rust. New releases come out
+often, and new changes land almost every day. `craft-update` checks each app, updates only the ones
+that changed, and installs them for your user with their menu entries, icons and file types. It
+needs no root access.
 
 > **Unofficial.** This is a small community script. It is not made by or affiliated with ArtCraft
 > or the Crafting Apps team. For the apps themselves, see
@@ -40,22 +42,42 @@ work too, but they haven't been tested yet.
 
 For each app in your list, `craft-update`:
 
+1. Looks up the app's latest release on GitHub (`github.com/storytold/<app>/releases/latest`).
+2. Skips the app if that version is already installed.
+3. Downloads the release tarball for your machine and checks it: its SHA-256 must match the
+   release's `SHA256SUMS.txt`, and that file must be signed by the ArtCraft release key.
+4. Unpacks it into `~/.local/share/craft-update/<app>`, links its programs into `~/.local/bin`
+   (the app and, where the release has one, its command-line tool such as `pdfcraft-cli`), and
+   installs the app's `.desktop` file, MIME types and icons into `~/.local/share`, so the app shows
+   up in your launcher.
+
+Nothing is compiled, so an update takes about as long as the download.
+
+When an app has no release build for your machine, or its line in the app list says `@source`,
+`craft-update` builds it from source instead:
+
 1. Clones `github.com/storytold/<app>` into `~/git/<app>` if it isn't there, or pulls the latest
    `main` (fast-forward only).
 2. Skips the build if the commit hasn't changed since the last successful build.
 3. Runs `cargo build --release --locked -p <app>` at low CPU priority.
-4. Links the binary into `~/.local/bin` and installs the app's `.desktop` file, MIME types and
-   icons into `~/.local/share`, so the app shows up in your launcher.
+4. Links the binary into `~/.local/bin` and installs the launcher files, as above.
 
-If a build fails, the app you already have keeps working, and the next run tries again.
+If an update fails, the app you already have keeps working, and the next run tries again.
 
 ## Requirements
+
+- `curl`, `tar` and `sha256sum`, which nearly every distribution has. With `gpg` installed, the
+  release signature is checked too; without it, only the checksum is.
+- `~/.local/bin` on your `PATH`.
+- Release builds exist for x86_64, aarch64 and riscv64 and need glibc 2.35 or newer (Ubuntu 22.04+,
+  Debian 12+, Fedora 36+; glibc 2.39 on riscv64). An installed app takes 100–350 MB.
+
+Building from source also needs:
 
 - `git` and a Rust toolchain (`cargo`). Your distribution's Rust packages work.
 - The usual build headers for desktop apps. SoundCraft and FilmCraft also need ALSA:
   - Fedora: `sudo dnf install gcc pkgconf-pkg-config gtk3-devel alsa-lib-devel`
   - Debian/Ubuntu: `sudo apt install build-essential pkg-config libgtk-3-dev libasound2-dev`
-- `~/.local/bin` on your `PATH`.
 - Disk space: each app's build folder (`~/git/<app>/target`) takes a couple of GB. A build takes a
   few minutes per app.
 
@@ -72,15 +94,15 @@ ask for it with `./install.sh --timer` (see [Optional daily updates](#optional-d
 `./install.sh --uninstall` removes the link and the timer. Your apps and their repos are never
 deleted.
 
-The first `craft-update` run clones and builds every app in the list, which can take a while.
+The first `craft-update` run downloads and installs every app in the list.
 
 ## Usage
 
 ```sh
-craft-update                    # update every app; rebuild only the ones that changed
+craft-update                    # update every app that has a new version
 craft-update photocraft         # update just these apps
-craft-update --force            # rebuild even if nothing changed
-craft-update --list             # show each app's built commit and how many new commits are waiting
+craft-update --force            # reinstall or rebuild even if nothing changed
+craft-update --list             # show each app's installed version and whether a newer one is out
 craft-update --watch            # dashboard: last update and new versions per app, live progress
 ```
 
@@ -89,34 +111,59 @@ craft-update --watch            # dashboard: last update and new versions per ap
 `craft-update --watch` shows a dashboard of your apps (the preview at the top of this page is a
 real recording):
 
-- **LAST UPDATED** is when each app was last built and installed.
-- **NEW VERSION** checks GitHub for newer commits each time you open the dashboard. It shows the
-  number of new commits when your copy of the repo already has them, and "update available" when
-  it doesn't yet.
+- **INSTALLED** is the release you have (`v0.23.2`), or the commit for an app built from source.
+- **LAST UPDATED** is when each app was last installed.
+- **NEW VERSION** checks GitHub each time you open the dashboard. It names the release that is
+  waiting. For an app built from source, it shows the number of new commits when your copy of the
+  repo already has them, and "update available" when it doesn't yet.
 - While an update is running, the dashboard stays on screen and redraws every second, with a
-  progress bar for the app being built. It works from any terminal, and exits when the update
-  finishes. Ctrl-C stops watching, not the update.
+  progress bar for the app being downloaded or built. It works from any terminal, and exits when
+  the update finishes. Ctrl-C stops watching, not the update.
 - With no update running, it prints the table once, including how the last run went.
 
-The run's full output, including cargo's own messages, is in `~/.local/state/craft-update/last-run.log`.
+The run's full output, including cargo's own messages for source builds, is in
+`~/.local/state/craft-update/last-run.log`.
 
 Only one update runs at a time. Starting a second one tells you to use `--watch` instead.
 
 ## Choosing apps
 
 The app list is `~/.config/craft-update/apps`. It's created on the first run. Put one app per line,
-optionally followed by extra `cargo build` flags:
+optionally followed by options:
 
 ```
 pdfcraft
-photocraft --features heif
 gridcraft @x11
+photocraft @source --features heif
 ```
 
-- To add an app, add its repo name and run `craft-update`. It's cloned and built for you.
+- To add an app, add its repo name and run `craft-update`. It's downloaded and installed for you.
 - To stop updating an app, delete its line. Nothing is uninstalled.
-- `--features heif` matches PhotoCraft's official builds, which can open HEIC/HEIF photos.
-- `@x11` is explained below.
+- `@source` builds the app from source instead of installing its release. See below.
+- `@x11` is explained under [known issues](#gnome-on-fedora-known-issues-and-workarounds).
+- Anything else on the line is passed to `cargo build` when the app is built from source, and
+  ignored otherwise. `--features heif` matches PhotoCraft's official builds, which can open
+  HEIC/HEIF photos.
+
+## Releases or source
+
+By default each app follows its **releases**: the versions the Crafting Apps team publishes, as the
+same builds you would download from GitHub. Nothing is compiled, and you need no Rust toolchain.
+
+Add `@source` to an app's line to follow its **`main` branch** instead. You get each change the
+day it lands, a few days or weeks before it reaches a release, at the cost of compiling the app
+yourself.
+
+You can switch an app either way by editing its line and running `craft-update <app>`:
+
+- From source to a release: the release replaces your build. If your build was newer than the
+  latest release, this moves the app back to that release. The app's `~/git/<app>` folder is no
+  longer used, and you can delete it to get its disk space back.
+- From a release to source: the app is built, and the release copy in
+  `~/.local/share/craft-update/<app>` is removed.
+
+Apps you installed with an earlier `craft-update`, which always built from source, switch to
+releases on the next run unless you add `@source`.
 
 ## Optional daily updates
 
@@ -142,8 +189,8 @@ These come from how the apps are built today, and are reported upstream.
 **Title bar doesn't match GNOME.** On GNOME Wayland, the apps draw a plain title bar that ignores
 your theme and dark mode. Add `@x11` after an app's name in the app list, and its launcher starts the
 app through Xwayland instead. GNOME then draws its normal title bar. Remove `@x11` and run
-`craft-update <app>` to switch back; nothing is rebuilt. PhotoCraft draws its own title bar, so it
-doesn't need this. Reported in
+`craft-update <app>` to switch back; nothing is downloaded or rebuilt. PhotoCraft draws its own
+title bar, so it doesn't need this. Reported in
 [gridcraft#54](https://github.com/storytold/gridcraft/issues/54),
 [pdfcraft#553](https://github.com/storytold/pdfcraft/issues/553),
 [deckcraft#26](https://github.com/storytold/deckcraft/issues/26),
@@ -184,12 +231,12 @@ PdfCraft only needs the `dejavu-sans-fonts` package. Reported in
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CRAFT_SRC_DIR` | `~/git` | Where the app repos live |
+| `CRAFT_SRC_DIR` | `~/git` | Where the repos of apps built from source live |
 | `CRAFT_UPDATE_NOTIFY` | unset (set by the timer) | Send a desktop notification after a run |
 
 ## Support
 
-If it saved you some time building the Crafting Apps, you can [buy me a coffee ☕](https://buymeacoffee.com/fqazzazee).
+If it saved you some time installing the Crafting Apps, you can [buy me a coffee ☕](https://buymeacoffee.com/fqazzazee).
 
 ## License
 
